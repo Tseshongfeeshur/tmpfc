@@ -99,17 +99,26 @@ function seed() {
     meds: [
       { id: 'm1', petId: 'p1', name: '关节营养软骨素', dose: '1 片 / 天', recordDate: addDays(t, -2), nextDate: addDays(t, 2) },
     ],
-    completions: [],   // {remId, date, by}
+    completions: [],   // {remId, nextDate, by}
     shareDones: [],    // {remId, by, at}
     share: null,       // {token, createdAt}
   };
 }
 
+let firstRun = false;
 function load() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) { db = JSON.parse(raw); return; }
-  } catch (e) { /* 数据损坏则重置 */ }
+  let raw = null;
+  try { raw = localStorage.getItem(KEY); } catch (e) { /* ignore */ }
+  firstRun = raw === null;   // 首次打开（localStorage 无 petcare_v1 数据）→ 触发三步引导
+  if (raw) {
+    try {
+      db = JSON.parse(raw);
+      // 迁移：丢弃缺少 nextDate 字段的旧版完成记录
+      if (Array.isArray(db.completions)) db.completions = db.completions.filter(c => c && c.nextDate);
+      save();
+      return;
+    } catch (e) { /* 数据损坏则重置 */ }
+  }
   db = seed();
   save();
 }
@@ -138,34 +147,49 @@ function dateText(s) {
   return `${d} 天后`;
 }
 
+/* 周期自然语言：90→每 3 个月、365→每年、180→每半年、21→约 3 周、30→每月 */
+function cycleLang(n) {
+  const map = { 21: '约 3 周', 30: '每月', 90: '每 3 个月', 180: '每半年', 365: '每年' };
+  return map[n] !== undefined ? map[n] : `每 ${n} 天`;
+}
+
+/* 完成判断：同时匹配 remId 与 nextDate */
 function isDone(remId) {
-  const t = todayStr();
-  return db.completions.some(c => c.remId === remId && c.date === t);
+  const r = db.reminders.find(x => x.id === remId);
+  if (!r) return false;
+  return db.completions.some(c => c.remId === remId && c.nextDate === r.nextDate);
+}
+
+/* 刚完成并顺延的任务：上一个到期日存在完成记录（近 7 天内完成的才展示） */
+function completedRecently(r) {
+  const occ = addDays(r.nextDate, -r.intervalDays);
+  return daysUntil(occ) >= -7 &&
+    db.completions.some(c => c.remId === r.id && c.nextDate === occ);
 }
 
 function lifeStage(species, age) {
   if (species === 'cat') return age < 1 ? 'young' : age <= 6 ? 'adult' : 'senior';
   return age < 1 ? 'young' : age <= 7 ? 'adult' : 'senior';
 }
-const STAGE_NAME = { young: '幼宠', adult: '成宠', senior: '老年' };
+const STAGE_NAME = { young: '幼年宠物', adult: '成年宠物', senior: '老年宠物' };
 const SPECIES_NAME = { dog: '犬', cat: '猫' };
 
 function rulesFor(species, age) {
   const st = lifeStage(species, age);
   if (st === 'young') return [
-    { type: 'deworm',  label: '体内外驱虫', intervalDays: 30,  desc: '幼宠代谢快，需按月驱虫' },
-    { type: 'vaccine', label: '疫苗接种',   intervalDays: 21,  desc: '幼宠免疫期，按免疫程序接种' },
-    { type: 'checkup', label: '健康体检',   intervalDays: 365, desc: '幼宠每年一次基础体检' },
+    { type: 'deworm',  label: '体内外驱虫', intervalDays: 30,  desc: '幼年宠物代谢快，需按月驱虫' },
+    { type: 'vaccine', label: '疫苗接种',   intervalDays: 21,  desc: '幼年宠物免疫期，按免疫程序接种' },
+    { type: 'checkup', label: '健康体检',   intervalDays: 365, desc: '幼年宠物每年一次基础体检' },
   ];
   if (st === 'adult') return [
-    { type: 'deworm',  label: '体内外驱虫', intervalDays: 90,  desc: '成宠每 3 个月驱虫一次' },
-    { type: 'vaccine', label: '疫苗接种',   intervalDays: 365, desc: '成宠每年加强一次' },
-    { type: 'checkup', label: '健康体检',   intervalDays: 365, desc: '成宠每年一次全面体检' },
+    { type: 'deworm',  label: '体内外驱虫', intervalDays: 90,  desc: '成年宠物每 3 个月驱虫一次' },
+    { type: 'vaccine', label: '疫苗接种',   intervalDays: 365, desc: '成年宠物每年加强一次' },
+    { type: 'checkup', label: '健康体检',   intervalDays: 365, desc: '成年宠物每年一次全面体检' },
   ];
   return [
-    { type: 'deworm',  label: '体内外驱虫', intervalDays: 90,  desc: '老年宠仍需定期驱虫' },
+    { type: 'deworm',  label: '体内外驱虫', intervalDays: 90,  desc: '老年宠物仍需定期驱虫' },
     { type: 'vaccine', label: '疫苗接种',   intervalDays: 365, desc: '每年加强免疫' },
-    { type: 'checkup', label: '健康体检',   intervalDays: 180, desc: '老年宠每半年体检，早发现早干预' },
+    { type: 'checkup', label: '健康体检',   intervalDays: 180, desc: '老年宠物每半年体检，早发现早干预' },
   ];
 }
 
@@ -207,6 +231,89 @@ function skeleton() {
 }
 
 /* ============================================================
+   首次打开：三步引导模态框（localStorage 无 petcare_v1 时触发）
+   ============================================================ */
+let guideOverlay = null;
+let guideStep = 0;
+const GUIDE_STEPS = [
+  { title: '创建宠物档案', text: '点击右上角的「添加宠物」按钮' },
+  { title: '填写宠物信息', text: '填写宠物信息，系统自动生成健康提醒' },
+  { title: '查看今日待办', text: '回到首页查看今日待办' },
+];
+
+const guideVisible = el => el && el.offsetParent !== null;
+
+/* 每一步要指向 / 高亮的元素 */
+function guideTargetEls(step) {
+  if (step === 0) {
+    const b = document.querySelector('.btn-add');
+    if (guideVisible(b)) return [b];                       // 桌面端：右上角按钮
+    return [...document.querySelectorAll('.bottombar a')]  // 移动端：底部导航的添加宠物
+      .filter(a => a.getAttribute('href') === '#/add');
+  }
+  if (step === 1) { const f = $('#petForm'); return f ? [f] : []; }
+  const bb = document.querySelector('.bottombar');         // 第三步：底部导航
+  if (guideVisible(bb)) return [bb];
+  const nl = $('#navLinks');
+  return nl ? [nl] : [];
+}
+
+function clearGuideGlow() {
+  document.querySelectorAll('.guide-glow').forEach(e => e.classList.remove('guide-glow'));
+}
+
+function renderGuide() {
+  if (!guideOverlay) {
+    guideOverlay = document.createElement('div');
+    guideOverlay.id = 'guideRoot';
+    document.body.appendChild(guideOverlay);
+  }
+  const s = GUIDE_STEPS[guideStep];
+  guideOverlay.innerHTML = `
+    <div class="guide-overlay"></div>
+    <div class="guide-card">
+      <div class="guide-head">
+        <span class="guide-step">第 ${guideStep + 1} 步 · 共 3 步</span>
+        <button class="guide-skip" data-action="guide-skip">跳过引导</button>
+      </div>
+      <div class="guide-title">${s.title}</div>
+      <div class="guide-text">${s.text}</div>
+      <div class="guide-foot">
+        <div class="guide-dots">${GUIDE_STEPS.map((_, i) => `<span class="guide-dot${i === guideStep ? ' on' : ''}"></span>`).join('')}</div>
+        <div class="guide-btns">
+          ${guideStep > 0 ? '<button class="btn btn-ghost btn-sm" data-action="guide-prev">上一步</button>' : ''}
+          <button class="btn btn-primary btn-sm" data-action="guide-next">${guideStep === 2 ? '开始使用' : '下一步'}</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.classList.add('guide-on');   // 让被高亮的导航浮在遮罩之上
+  clearGuideGlow();
+  guideTargetEls(guideStep).forEach(el => el.classList.add('guide-glow'));
+}
+
+function openGuide(step) {
+  guideStep = step;
+  // 第 2 / 3 步需要切换到对应页面才能指向目标元素
+  if (step === 1 && location.hash !== '#/add') location.hash = '#/add';
+  if (step === 2 && location.hash !== '#/') location.hash = '#/';
+  renderGuide();
+  // 等页面（含骨架屏）渲染完成后再高亮目标
+  setTimeout(() => {
+    if (guideStep !== step) return;
+    clearGuideGlow();
+    guideTargetEls(step).forEach(el => el.classList.add('guide-glow'));
+  }, 650);
+}
+
+function closeGuide(finished) {
+  guideStep = 0;
+  if (guideOverlay) { guideOverlay.remove(); guideOverlay = null; }
+  document.body.classList.remove('guide-on');
+  clearGuideGlow();
+  if (finished) toast('引导完成，开始使用 PetCare 吧');
+}
+
+/* ============================================================
    页面渲染
    ============================================================ */
 
@@ -215,11 +322,11 @@ function renderHome() {
   const pets = db.pets;
   if (pets.length === 0) {
     return `<div class="page">
-      <div class="empty" style="margin-top:40px">
+      <div class="empty first-pet-card">
         <div class="empty-icon">${icon('paw')}</div>
-        <h3>还没有宠物档案</h3>
-        <p>添加你的第一只宠物，PetCare 会自动为它生成驱虫、疫苗、体检提醒时间线。</p>
-        <a class="btn btn-primary" href="#/add">${icon('plus')}添加你的第一只宠物</a>
+        <h2 class="first-pet-title">添加你的第一只宠物</h2>
+        <p class="first-pet-sub">系统会自动生成驱虫、疫苗、体检提醒</p>
+        <a class="btn btn-primary btn-lg" href="#/add">${icon('plus')}开始添加</a>
       </div>
     </div>`;
   }
@@ -230,7 +337,7 @@ function renderHome() {
     .sort((a, b) => a.days - b.days || (a.r.type === b.r.type ? 0 : 1));
   const todayTasks = all.filter(x => x.days <= 0 && !isDone(x.r.id));
   const soonTasks = all.filter(x => x.days > 0 && x.days <= 7 && !isDone(x.r.id));
-  const doneTasks = all.filter(x => isDone(x.r.id) && x.days <= 7);
+  const doneTasks = all.filter(x => completedRecently(x.r));  // 近期已完成（已顺延）的任务
 
   const todayTxt = new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
   const urgentCount = todayTasks.filter(x => urgencyOf(x.days) === 'red').length;
@@ -275,24 +382,24 @@ function renderHome() {
     </div>`;
   } else {
     if (todayTasks.length) {
-      html += `<div class="task-group-label">今天 / 已逾期</div>` + todayTasks.map(taskHTML).join('');
+      html += `<div class="task-group-label">今天 / 已逾期</div>` + todayTasks.map(x => taskHTML(x)).join('');
     }
     if (soonTasks.length) {
-      html += `<div class="task-group-label">未来 7 天</div>` + soonTasks.map(taskHTML).join('');
+      html += `<div class="task-group-label">未来 7 天</div>` + soonTasks.map(x => taskHTML(x)).join('');
     }
     if (doneTasks.length) {
-      html += `<div class="task-group-label">已完成</div>` + doneTasks.map(taskHTML).join('');
+      html += `<div class="task-group-label">已完成</div>` + doneTasks.map(x => taskHTML(x, true)).join('');
     }
   }
   html += `</div>`;
   return html;
 }
 
-function taskHTML({ r, pet, days }) {
+function taskHTML({ r, pet, days }, doneOverride) {
   const u = urgencyOf(days);
   const um = URG_META[u];
   const tm = TYPE_META[r.type];
-  const done = isDone(r.id);
+  const done = doneOverride !== undefined ? doneOverride : isDone(r.id);
   const shareDone = db.shareDones.find(s => s.remId === r.id);
   return `<div class="task ${done ? 'done' : ''}" data-task="${r.id}">
     <div class="task-urgency ${um.cls}"></div>
@@ -306,7 +413,7 @@ function taskHTML({ r, pet, days }) {
       <div class="task-meta">
         <span class="task-date ${um.cls}">${dateText(r.nextDate)}</span>·
         <span>${cnDate(r.nextDate)}</span>·
-        <span>每 ${r.intervalDays} 天</span>
+        <span>${cycleLang(r.intervalDays)}</span>
         ${shareDone && !done ? `· <span style="color:var(--brand-deep);font-weight:700">${esc(shareDone.by)} 已标记完成</span>` : ''}
       </div>
     </div>
@@ -337,8 +444,9 @@ function renderAdd() {
           </div>
           <div class="field">
             <label for="fName">姓名<span class="req">*</span></label>
-            <input id="fName" type="text" maxlength="12" placeholder="例如：豆豆" autocomplete="off">
+            <input id="fName" type="text" placeholder="例如：豆豆" autocomplete="off">
             <span class="err" id="errName">${icon('alert')}请填写宠物姓名</span>
+            <span class="name-hint" id="nameHint">最多输入 12 个字符</span>
           </div>
           <div class="field">
             <label for="fAge">年龄（岁）<span class="req">*</span></label>
@@ -353,6 +461,7 @@ function renderAdd() {
         <div style="margin-top:22px;display:flex;gap:10px">
           <button type="submit" class="btn btn-primary btn-block">${icon('check')}创建档案并生成提醒</button>
         </div>
+        <span class="name-hint" id="errNameCut" style="margin-top:12px">${icon('alert')}名字已截断至 12 字符</span>
       </form>
 
       <div>
@@ -360,7 +469,7 @@ function renderAdd() {
         <div class="card" style="margin-top:16px">
           <div class="card-title">${icon('info')}说明</div>
           <p style="font-size:13px;color:var(--ink-2);line-height:1.7">
-            提交后系统会按宠物的<strong>生命周期阶段</strong>（幼宠 / 成宠 / 老年）自动生成提醒时间线。
+            提交后系统会按宠物的<strong>成长阶段</strong>（幼年宠物 / 成年宠物 / 老年宠物）自动生成提醒时间线。
             所有周期都可以在宠物详情页自定义修改，时间线会同步更新。
           </p>
         </div>
@@ -388,7 +497,7 @@ function rulePreviewHTML() {
       return `<div class="rule-item">
         <div class="task-icon ${tm.cls}" style="width:34px;height:34px;border-radius:11px">${icon(tm.icon)}</div>
         <div><div class="ri-name">${r.label}</div><div class="ri-desc">${r.desc}</div></div>
-        <div class="ri-cycle">每 ${r.intervalDays} 天</div>
+        <div class="ri-cycle">${cycleLang(r.intervalDays)}</div>
       </div>`;
     }).join('')}
     <div class="rule-note">提交后将按以上周期自动创建提醒，可随时在详情页调整。</div>`;
@@ -513,7 +622,7 @@ function timelineItemHTML(r) {
               <button class="icon-btn save" data-action="save-cycle" data-id="${r.id}" aria-label="保存周期">${icon('check')}</button>
               <button class="icon-btn cancel" data-action="cancel-cycle" aria-label="取消">${icon('x')}</button>
              </span>`
-          : `<span class="cycle-chip">${icon('refresh')}每 ${r.intervalDays} 天</span>`}
+          : `<span class="cycle-chip">${icon('refresh')}${cycleLang(r.intervalDays)}</span>`}
       </div>
     </div>
     ${editing ? '' : `<button class="icon-btn" data-action="edit-cycle" data-id="${r.id}" aria-label="编辑周期" title="编辑周期">${icon('edit')}</button>`}
@@ -717,7 +826,15 @@ function bindRoute(hash) {
   if (hash === '#/add') {
     $('#petForm')?.addEventListener('submit', onAddPet);
     ['#fName', '#fAge'].forEach(sel => {
-      $(sel)?.addEventListener('input', () => { $('#rulePreview').innerHTML = rulePreviewHTML(); });
+      $(sel)?.addEventListener('input', () => {
+        $('#rulePreview').innerHTML = rulePreviewHTML();
+        // 姓名实时字数提示：超过 12 字符显示红色提示
+        if (sel === '#fName') {
+          const over = $('#fName').value.length > 12;
+          $('#nameHint').classList.toggle('show', over);
+          if (!over) $('#errNameCut').classList.remove('show');
+        }
+      });
     });
   }
   if (hash.startsWith('#/pet/')) {
@@ -733,7 +850,7 @@ function bindRoute(hash) {
 function onAddPet(e) {
   e.preventDefault();
   const nameEl = $('#fName'), ageEl = $('#fAge');
-  const name = nameEl.value.trim();
+  let name = nameEl.value.trim();
   const age = parseFloat(ageEl.value);
   let ok = true;
   const mark = (el, errSel, bad) => {
@@ -744,6 +861,16 @@ function onAddPet(e) {
   mark(nameEl, '#errName', !name);
   mark(ageEl, '#errAge', isNaN(age) || age < 0 || age > 30);
   if (!ok) { toast('请先补全必填信息', 'err'); return; }
+
+  // 提交时发生过截断 → 截断至 12 字符，在表单底部提示，请用户确认后再次提交
+  if (name.length > 12) {
+    name = name.slice(0, 12);
+    nameEl.value = name;
+    $('#nameHint').classList.remove('show');
+    $('#errNameCut').classList.add('show');
+    return;
+  }
+  $('#errNameCut').classList.remove('show');
 
   const pet = {
     id: 'p' + uid(), name, species: addForm.species,
@@ -824,10 +951,18 @@ document.addEventListener('click', e => {
   if (a === 'toggle-done') {
     const r = db.reminders.find(x => x.id === id);
     if (!r) return;
-    const t = todayStr();
-    const i = db.completions.findIndex(c => c.remId === id && c.date === t);
-    if (i >= 0) { db.completions.splice(i, 1); toast('已恢复为未完成'); }
-    else { db.completions.push({ remId: id, date: t, by: '我' }); toast(`${petById(r.petId)?.name || ''}的「${r.label}」完成啦`); }
+    // 本次要完成 / 撤销的那一次到期日（当前 nextDate 往前推一个周期）
+    const occ = addDays(r.nextDate, -r.intervalDays);
+    const i = db.completions.findIndex(c => c.remId === id && c.nextDate === occ);
+    if (i >= 0) {
+      db.completions.splice(i, 1);
+      r.nextDate = occ;    // 取消完成：回滚到原到期日
+      toast('已恢复为未完成');
+    } else {
+      db.completions.push({ remId: id, nextDate: r.nextDate, by: '我' });
+      r.nextDate = addDays(r.nextDate, r.intervalDays);   // 自动顺延一个周期
+      toast(`${petById(r.petId)?.name || ''}的「${r.label}」完成啦，下次已顺延至 ${cnDate(r.nextDate)}`);
+    }
     save();
     route();
     return;
@@ -851,13 +986,13 @@ document.addEventListener('click', e => {
     r.intervalDays = v;
     editingCycleId = null;
     save();
-    toast(`「${r.label}」周期已更新为每 ${v} 天，时间线同步完成`);
+    toast(`「${r.label}」周期已更新为${cycleLang(v)}，时间线同步完成`);
     route();
     return;
   }
 
   if (a === 'gen-share' || a === 'regen-share') {
-    if (a === 'regen-share' && db.share && !confirm('重新生成后，旧链接将失效。确定继续？')) return;
+    if (a === 'regen-share' && db.share && !confirm('重新生成后，之前发给家人的链接将失效，是否需要重新生成？')) return;
     db.share = { token: uid() + uid(), createdAt: todayStr() };
     save();
     toast(a === 'gen-share' ? '共享链接已生成' : '已生成新链接，旧链接失效');
@@ -892,6 +1027,15 @@ document.addEventListener('click', e => {
     route();
     return;
   }
+
+  /* 三步引导 */
+  if (a === 'guide-skip') { closeGuide(false); return; }
+  if (a === 'guide-prev') { openGuide(guideStep - 1); return; }
+  if (a === 'guide-next') {
+    if (guideStep === 2) { closeGuide(true); return; }
+    openGuide(guideStep + 1);
+    return;
+  }
 });
 
 function fallbackCopy(text, done) {
@@ -916,3 +1060,5 @@ document.addEventListener('keydown', e => {
 window.addEventListener('hashchange', route);
 load();
 route();
+/* 首次打开（localStorage 中无 petcare_v1 数据）→ 弹出三步引导 */
+if (firstRun) setTimeout(() => openGuide(0), 700);
